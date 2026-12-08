@@ -1,0 +1,149 @@
+name: Build FanchmWrt XG-040G-MD Docker
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [fanchmwrt-25.12.6]
+    paths:
+      - ".github/workflows/build.yml"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+
+    steps:
+      - name: Clone FanchmWrt
+        run: |
+          git clone -b fanchmwrt-25.12.6 --depth 1 https://github.com/ml8yuj/fanchmwrt.git openwrt
+          cd openwrt
+          echo "commit: $(git log -1 --oneline)"
+
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: true
+          swap-storage: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev python3-setuptools \
+            rsync swig unzip zlib1g-dev file wget ccache libelf-dev
+
+      - name: Cache dl
+        uses: actions/cache@v4
+        with:
+          path: openwrt/dl
+          key: fanchmwrt-dl-v1
+          restore-keys: fanchmwrt-dl-
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: fanchmwrt-ccache-${{ github.run_id }}
+          restore-keys: fanchmwrt-ccache-
+
+      - name: Update and install feeds
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure target and packages
+        working-directory: openwrt
+        run: |
+          export CCACHE_DIR=$HOME/.ccache
+          echo "CONFIG_TARGET_airoha=y" > .config
+          echo "CONFIG_TARGET_airoha_an7581=y" >> .config
+          make defconfig
+
+          CANDS=$(grep -oE 'TARGET_airoha_an7581_DEVICE_[A-Za-z0-9_.-]*xg[-_]040g[-_]md[A-Za-z0-9_.-]*' tmp/.config-target.in | sort -u || true)
+          echo "候选设备符号:"
+          echo "$CANDS"
+          DEV=$(echo "$CANDS" | grep -E 'ubi$' | head -1)
+          if [ -z "$DEV" ]; then DEV=TARGET_airoha_an7581_DEVICE_nokia_xg-040g-md-ubi; fi
+          echo "选定设备: CONFIG_${DEV}=y"
+
+          {
+            echo "CONFIG_${DEV}=y"
+            printf '%s\n' \
+              CONFIG_PACKAGE_uhttpd=y \
+              CONFIG_PACKAGE_uhttpd-mod-ubus=y \
+              CONFIG_PACKAGE_uhttpd-mod-ucode=y \
+              CONFIG_PACKAGE_luci=y \
+              CONFIG_PACKAGE_luci-base=y \
+              CONFIG_PACKAGE_luci-compat=y \
+              CONFIG_PACKAGE_luci-mod-admin-full=y \
+              CONFIG_PACKAGE_luci-mod-dashboard=y \
+              CONFIG_PACKAGE_luci-theme-bootstrap=y \
+              CONFIG_PACKAGE_luci-i18n-base-zh-cn=y \
+              CONFIG_PACKAGE_luci-app-package-manager=y \
+              CONFIG_PACKAGE_docker=y \
+              CONFIG_PACKAGE_dockerd=y \
+              CONFIG_PACKAGE_containerd=y \
+              CONFIG_PACKAGE_runc=y \
+              CONFIG_PACKAGE_luci-app-dockerman=y \
+              CONFIG_PACKAGE_luci-i18n-dockerman-zh-cn=y \
+              CONFIG_PACKAGE_kmod-usb-core=y \
+              CONFIG_PACKAGE_kmod-usb3=y \
+              CONFIG_PACKAGE_kmod-usb-storage=y \
+              CONFIG_PACKAGE_kmod-usb-storage-uas=y \
+              CONFIG_PACKAGE_kmod-fs-ext4=y \
+              CONFIG_PACKAGE_kmod-fs-vfat=y \
+              CONFIG_PACKAGE_kmod-nls-utf8=y \
+              CONFIG_PACKAGE_kmod-nls-cp437=y \
+              CONFIG_PACKAGE_block-mount=y \
+              CONFIG_PACKAGE_e2fsprogs=y \
+              CONFIG_PACKAGE_fdisk=y \
+              CONFIG_PACKAGE_kmod-br-netfilter=y \
+              CONFIG_PACKAGE_kmod-veth=y \
+              CONFIG_PACKAGE_kmod-tun=y \
+              CONFIG_PACKAGE_kmod-nf-nat=y \
+              CONFIG_PACKAGE_kmod-nf-conntrack=y \
+              CONFIG_CCACHE=y
+          } >> .config
+
+          make defconfig
+
+          echo "===== 校验 ====="
+          grep -E "CONFIG_${DEV}=y" .config || { echo "错误: 设备符号被丢弃"; exit 1; }
+          grep -E "CONFIG_PACKAGE_uhttpd=y" .config || { echo "错误: uhttpd 缺失"; exit 1; }
+          grep -E "CONFIG_PACKAGE_luci=y" .config || { echo "错误: luci 缺失"; exit 1; }
+          grep -E "CONFIG_PACKAGE_docker=y" .config || { echo "错误: docker 缺失"; exit 1; }
+          grep -E "CONFIG_PACKAGE_kmod-airoha-xpon=y" .config || echo "警告: kmod-airoha-xpon 未选中（检查 pon_drivers feed）"
+          grep -E "CONFIG_PACKAGE_kmod-airoha-en7572=y" .config || echo "警告: kmod-airoha-en7572 未选中"
+          echo "===== 校验通过 ====="
+
+      - name: Download sources
+        working-directory: openwrt
+        run: make -j$(nproc) download V=s || make -j$(nproc) download V=s
+
+      - name: Build firmware
+        working-directory: openwrt
+        env:
+          CCACHE_DIR: /home/runner/.ccache
+        run: make -j$(nproc) V=s || make -j1 V=s
+
+      - name: Collect artifacts
+        working-directory: openwrt
+        run: |
+          mkdir -p ../out
+          find bin/targets/airoha/an7581 -maxdepth 1 -type f \( -name '*xg-040g*' -o -name 'sha256sums' \) -exec cp -v {} ../out/ \;
+          ls -lh ../out
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: fanchmwrt-xg040g-md-docker
+          path: out/*
+          if-no-files-found: error
+          retention-days: 15
