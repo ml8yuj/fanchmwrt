@@ -55,8 +55,18 @@ jobs:
       - name: Update and install feeds
         working-directory: openwrt
         run: |
-          ./scripts/feeds update -a
-          ./scripts/feeds install -a
+          grep -q pon_drivers feeds.conf.default || \
+            echo "src-git pon_drivers https://github.com/pbs05/openwrt-pon-drivers.git" >> feeds.conf.default
+          grep -q pon_userspace feeds.conf.default || \
+            echo "src-git pon_userspace https://github.com/pbs05/openwrt-pon-userspace.git" >> feeds.conf.default
+          ./scripts/feeds update -a || ./scripts/feeds update -a
+          ./scripts/feeds install -a || ./scripts/feeds install -a
+
+          echo "===== PON feed 校验 ====="
+          test -f feeds/pon_drivers/airoha-xpon/Makefile || { echo "错误: airoha-xpon 源码不在"; exit 1; }
+          test -f feeds/pon_drivers/airoha-pon-frontends/Makefile || { echo "错误: pon-frontends 源码不在"; exit 1; }
+          test -f feeds/pon_userspace/airoha-ponctl/Makefile || { echo "错误: airoha-ponctl 源码不在"; exit 1; }
+          echo "PON feed OK"
 
       - name: Configure target and packages
         working-directory: openwrt
@@ -87,6 +97,12 @@ jobs:
               CONFIG_PACKAGE_luci-theme-bootstrap=y \
               CONFIG_PACKAGE_luci-i18n-base-zh-cn=y \
               CONFIG_PACKAGE_luci-app-package-manager=y \
+              CONFIG_PACKAGE_kmod-airoha-pon-frontend=y \
+              CONFIG_PACKAGE_kmod-airoha-xpon=y \
+              CONFIG_PACKAGE_kmod-airoha-en7572=y \
+              CONFIG_PACKAGE_airoha-ponctl=y \
+              CONFIG_PACKAGE_airoha-pond=y \
+              CONFIG_PACKAGE_luci-app-pon=y \
               CONFIG_PACKAGE_docker=y \
               CONFIG_PACKAGE_dockerd=y \
               CONFIG_PACKAGE_containerd=y \
@@ -118,9 +134,13 @@ jobs:
           grep -E "CONFIG_${DEV}=y" .config || { echo "错误: 设备符号被丢弃"; exit 1; }
           grep -E "CONFIG_PACKAGE_uhttpd=y" .config || { echo "错误: uhttpd 缺失"; exit 1; }
           grep -E "CONFIG_PACKAGE_luci=y" .config || { echo "错误: luci 缺失"; exit 1; }
-          grep -E "CONFIG_PACKAGE_docker=y" .config || { echo "错误: docker 缺失"; exit 1; }
-          grep -E "CONFIG_PACKAGE_kmod-airoha-xpon=y" .config || echo "警告: kmod-airoha-xpon 未选中（检查 pon_drivers feed）"
-          grep -E "CONFIG_PACKAGE_kmod-airoha-en7572=y" .config || echo "警告: kmod-airoha-en7572 未选中"
+          grep -q "CONFIG_PACKAGE_docker=y" .config || { echo "错误: docker 缺失"; exit 1; }
+          for p in kmod-airoha-pon-frontend kmod-airoha-xpon kmod-airoha-en7572 airoha-ponctl; do
+            grep -q "CONFIG_PACKAGE_$p=y" .config || { echo "错误: $p 被丢弃（PON 驱动必须存在）"; exit 1; }
+          done
+          echo "PON 包已确认选中"
+          grep -q "CONFIG_PACKAGE_airoha-pond=y" .config || echo "警告: airoha-pond 未选中"
+          grep -q "CONFIG_PACKAGE_luci-app-pon=y" .config || echo "警告: luci-app-pon 未选中"
           echo "===== 校验通过 ====="
 
       - name: Download sources
@@ -132,6 +152,17 @@ jobs:
         env:
           CCACHE_DIR: /home/runner/.ccache
         run: make -j$(nproc) V=s || make -j1 V=s
+
+      - name: Verify PON packages in image
+        working-directory: openwrt
+        run: |
+          MF=$(ls bin/targets/airoha/an7581/*xg-040g*manifest | head -1)
+          echo "manifest: $MF"
+          grep -E 'airoha-xpon|airoha-en7572|ponctl|luci-app-pon' "$MF" || {
+            echo "错误: 镜像清单里没有 PON 包"
+            exit 1
+          }
+          echo "PON 包已进入镜像"
 
       - name: Collect artifacts
         working-directory: openwrt
